@@ -1,0 +1,3 @@
+﻿<Project>
+  <Import Project="..\build\DFN_BMS.props" />
+</Project>

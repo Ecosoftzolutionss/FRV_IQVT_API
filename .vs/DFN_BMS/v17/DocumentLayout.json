@@ -1,0 +1,37 @@
+{
+  "Version": 1,
+  "WorkspaceRootPath": "D:\\IQVT-06-07-2026\\IQVT_API\\",
+  "Documents": [
+    {
+      "AbsoluteMoniker": "D:0:0:{5694F0ED-DFA9-4980-A2D5-35326C0176A6}|DFN_BMS\\DFN_BMS.csproj|d:\\iqvt-06-07-2026\\iqvt_api\\dfn_bms\\appsettings.json||{90A6B3A7-C1A3-4009-A288-E2FF89E96FA0}",
+      "RelativeMoniker": "D:0:0:{5694F0ED-DFA9-4980-A2D5-35326C0176A6}|DFN_BMS\\DFN_BMS.csproj|solutionrelative:dfn_bms\\appsettings.json||{90A6B3A7-C1A3-4009-A288-E2FF89E96FA0}"
+    }
+  ],
+  "DocumentGroupContainers": [
+    {
+      "Orientation": 0,
+      "VerticalTabListWidth": 256,
+      "DocumentGroups": [
+        {
+          "DockedWidth": 200,
+          "SelectedChildIndex": 0,
+          "Children": [
+            {
+              "$type": "Document",
+              "DocumentIndex": 0,
+              "Title": "appsettings.json",
+              "DocumentMoniker": "D:\\IQVT-06-07-2026\\IQVT_API\\DFN_BMS\\appsettings.json",
+              "RelativeDocumentMoniker": "DFN_BMS\\appsettings.json",
+              "ToolTip": "D:\\IQVT-06-07-2026\\IQVT_API\\DFN_BMS\\appsettings.json",
+              "RelativeToolTip": "DFN_BMS\\appsettings.json",
+              "ViewState": "AgIAAAAAAAAAAAAAAAAAAAIAAABjAAAAAAAAAA==",
+              "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.001642|",
+              "WhenOpened": "2026-07-09T10:05:44.87Z",
+              "EditorCaption": ""
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
