@@ -38,7 +38,6 @@ namespace DFN_BMS.Helpers
             var clean = CleanTrailer(barcode.Trim());
 
             var tokens = clean.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-
             if (tokens.Length < 3)
                 return (null, null, 1);
 
@@ -103,7 +102,7 @@ namespace DFN_BMS.Helpers
                 return (
                     boxQrMatch.Groups[1].Value,
                     boxQrMatch.Groups[3].Value,
-                    int.Parse(boxQrMatch.Groups[2].Value)
+                   int.Parse(boxQrMatch.Groups[2].Value)
                 );
             }
 
@@ -116,7 +115,6 @@ namespace DFN_BMS.Helpers
                     .OrderByDescending(s => s.Length)
                     .FirstOrDefault();
             }
-
             return (partNo, serialNo, 1);
         }
 

@@ -110,7 +110,6 @@ namespace DFN_BMS.Controllers
                     on p.UomId equals u.UomId into uoms
 
                 from u in uoms.DefaultIfEmpty()
-
                 where p.PartId == id && p.IsActive
 
                 select new

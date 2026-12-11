@@ -13,7 +13,6 @@ namespace DFN_BMS.Controllers
     public class PartScanController : ControllerBase
     {
         private readonly AppDbContext _context;
-
         public PartScanController(AppDbContext context)
         {
             _context = context;
@@ -86,19 +85,18 @@ namespace DFN_BMS.Controllers
                 Parts = parts
             });
         }
-
-
-        // ── POST /api/partscan/scan ───────────────────────────────────────────
+        // Requires: using System.Text.RegularExpressions;
         [HttpPost("scan")]
         public async Task<IActionResult> Scan([FromBody] ScanRequest req)
         {
-            if (string.IsNullOrWhiteSpace(req.Barcode))
+            if (req == null || string.IsNullOrWhiteSpace(req.Barcode))
                 return BadRequest("Barcode is empty");
 
             var barcode = req.Barcode.Trim();
 
-            // ── Step 1: Find pending invoice (moved up — need customer before parsing) ──
+            // ── Step 1: Find pending invoice (need customer before parsing) ───
             var invoice = await _context.Invoices
+                .AsNoTracking()
                 .Where(x => x.CreatedBy == req.UserId && x.DispatchStatus == "Pending")
                 .OrderByDescending(x => x.Id)
                 .FirstOrDefaultAsync();
@@ -107,9 +105,10 @@ namespace DFN_BMS.Controllers
                 return BadRequest("No pending invoice found for this user");
 
             var customer = await _context.CustomerMasters
+                .AsNoTracking()
                 .FirstOrDefaultAsync(x => x.CustomerId == invoice.CustomerId);
 
-            // ── Step 2: Parse barcode using the customer's configured Barcode Type ────
+            // ── Step 2: Parse barcode using the customer's configured Barcode Type ──
             var (parsedPartNo, parsedSerialNo, scannedQty) =
                 BarcodeParser.Parse(barcode, customer?.BarcodeType);
 
@@ -119,17 +118,21 @@ namespace DFN_BMS.Controllers
             if (string.IsNullOrEmpty(parsedSerialNo))
                 return BadRequest($"Could not extract Serial Number from barcode. Raw: '{barcode}'");
 
+            if (scannedQty <= 0)
+                return BadRequest("Scanned quantity must be greater than zero.");
+
             var allPendingLines = await _context.Invoices
+                .AsNoTracking()
                 .Where(x =>
                     x.InvoiceNumber == invoice.InvoiceNumber &&
                     x.DispatchStatus == "Pending")
                 .ToListAsync();
 
             // ── Step 3: Match part number ─────────────────────────────────────
-            // ── Step 3: Match part number ─────────────────────────────────────
             // Compare with dashes/spaces stripped, since KIA barcodes print
             // "28530-08360" but invoice data stores "2853008360".
-            string NormalizePart(string s) => Regex.Replace(s ?? "", @"[^A-Za-z0-9]", "").ToUpperInvariant();
+            static string NormalizePart(string s) =>
+                Regex.Replace(s ?? "", @"[^A-Za-z0-9]", "").ToUpperInvariant();
 
             string normalizedScanned = NormalizePart(parsedPartNo);
 
@@ -137,7 +140,10 @@ namespace DFN_BMS.Controllers
                 allPendingLines.FirstOrDefault(x =>
                     NormalizePart(x.PartNumber) == normalizedScanned) ??
                 allPendingLines.FirstOrDefault(x =>
-                    normalizedScanned.Contains(NormalizePart(x.PartNumber)));
+                {
+                    var p = NormalizePart(x.PartNumber);
+                    return p.Length > 0 && normalizedScanned.Contains(p); // guard: empty part would match everything
+                });
 
             if (matchedLine == null)
                 return BadRequest($"Part '{parsedPartNo}' not found in invoice {invoice.InvoiceNumber}");
@@ -147,14 +153,9 @@ namespace DFN_BMS.Controllers
                 .Where(x => x.PartNumber == partNo)
                 .Sum(x => x.Quantity);
 
-
-            // Validate scanned quantity
-            if (scannedQty <= 0)
-                return BadRequest("Scanned quantity must be greater than zero.");
-
             // Identify scan type
             bool isBoxBarcode =
-                barcode.Contains(" ") &&
+                barcode.Contains(' ') &&
                 Regex.IsMatch(barcode, @"\d{10,}");
 
             bool requireBox = customer?.IsBox == true;
@@ -167,156 +168,402 @@ namespace DFN_BMS.Controllers
             if (!isBoxBarcode && !requirePart)
                 return BadRequest("Part scanning is not required for this customer.");
 
+            // ── Step 4+: Transactional work (retry-safe) ──────────────────────
+            var strategy = _context.Database.CreateExecutionStrategy();
 
-            // ── Step 4: Duplicate serial check ────────────────────────────────
-
-            // Step 4: Start transaction and check duplicate serial
-            await using var transaction = await _context.Database.BeginTransactionAsync(
-                System.Data.IsolationLevel.Serializable);
-
-            bool alreadyScanned = await _context.PartScanSerials
-                .AnyAsync(x =>
-                    x.Invoice_Number == invoice.InvoiceNumber &&
-                    x.Serial_No == parsedSerialNo);
-
-            if (alreadyScanned)
-                return BadRequest($"Duplicate! Serial '{parsedSerialNo}' already scanned.");
-
-            // ── Step 5: Ensure header ─────────────────────────────────────────
-            var header = await _context.PartScanHeader
-                .FirstOrDefaultAsync(x =>
-                    x.Invoice_Number == invoice.InvoiceNumber && x.Is_Active);
-
-            if (header == null)
+            // Explicit <IActionResult> is required: the lambda returns both
+            // BadRequestObjectResult and OkObjectResult, which have no common inferred type.
+            return await strategy.ExecuteAsync<IActionResult>(async () =>
             {
-                header = new PartScanHeader
+                // On a retry, drop entities left tracked by the failed attempt
+                _context.ChangeTracker.Clear();
+
+                await using var transaction =
+                    await _context.Database.BeginTransactionAsync(
+                        System.Data.IsolationLevel.Serializable);
+
+                try
                 {
-                    Invoice_Number = invoice.InvoiceNumber,
-                    Customer_Name = customer?.CustomerName ?? "",
-                    Customer_No = invoice.CustomerId,
-                    Status = "IN PROGRESS",
-                    Total_Qty = allPendingLines.Sum(x => x.Quantity),
-                    Scanned_Qty = 0,
-                    Is_Active = true,
-                    Created_By = req.UserId,
-                    Created_On = DateTime.Now
-                };
-                _context.PartScanHeader.Add(header);
-                await _context.SaveChangesAsync();
-            }
+                    // Step 4: Duplicate serial check
+                    bool alreadyScanned = await _context.PartScanSerials
+                        .AnyAsync(x =>
+                            x.Invoice_Number == invoice.InvoiceNumber &&
+                            x.Serial_No == parsedSerialNo);
 
-            // ── Step 6: Ensure detail row ─────────────────────────────────────
-            var detail = await _context.PartScanDetails
-                .FirstOrDefaultAsync(x =>
-                    x.Header_Id == header.Id &&
-                    x.Part_No == partNo &&
-                    x.Is_Active);
+                    if (alreadyScanned)
+                    {
+                        await transaction.RollbackAsync();
+                        return BadRequest($"Duplicate! Serial '{parsedSerialNo}' already scanned.");
+                    }
 
-            if (detail == null)
-            {
-                detail = new PartScanDetail
+                    // Step 5: Ensure header
+                    var header = await _context.PartScanHeader
+                        .FirstOrDefaultAsync(x =>
+                            x.Invoice_Number == invoice.InvoiceNumber && x.Is_Active);
+
+                    if (header == null)
+                    {
+                        header = new PartScanHeader
+                        {
+                            Invoice_Number = invoice.InvoiceNumber,
+                            Customer_Name = customer?.CustomerName ?? "",
+                            Customer_No = invoice.CustomerId,
+                            Status = "IN PROGRESS",
+                            Total_Qty = allPendingLines.Sum(x => x.Quantity),
+                            Scanned_Qty = 0,
+                            Is_Active = true,
+                            Created_By = req.UserId,
+                            Created_On = DateTime.Now
+                        };
+                        _context.PartScanHeader.Add(header);
+                        await _context.SaveChangesAsync();
+                    }
+
+                    // Step 6: Ensure detail row
+                    var detail = await _context.PartScanDetails
+                        .FirstOrDefaultAsync(x =>
+                            x.Header_Id == header.Id &&
+                            x.Part_No == partNo &&
+                            x.Is_Active);
+
+                    if (detail == null)
+                    {
+                        detail = new PartScanDetail
+                        {
+                            Header_Id = header.Id,
+                            Part_No = partNo,
+                            Invoice_Qty = invoiceQty,
+                            Label_Qty = 0,
+                            Box_Qty = 0,
+                            Part_Qty = 0,
+                            Is_Active = true,
+                            Created_By = req.UserId,
+                            Created_On = DateTime.Now
+                        };
+                        _context.PartScanDetails.Add(detail);
+                        await _context.SaveChangesAsync();
+                    }
+
+                    // Step 7: Validate current quantity + scanned quantity
+                    int currentQty = isBoxBarcode ? detail.Box_Qty : detail.Part_Qty;
+
+                    if (currentQty + scannedQty > invoiceQty)
+                    {
+                        await transaction.RollbackAsync(); // also discards the header/detail just created
+                        return BadRequest(
+                            $"Scan quantity exceeded for {partNo}. " +
+                            $"Current: {currentQty}, Scanned: {scannedQty}, " +
+                            $"Invoice: {invoiceQty}");
+                    }
+
+                    // Step 8: Record unique serial
+                    _context.PartScanSerials.Add(new PartScanSerial
+                    {
+                        Header_Id = header.Id,
+                        Detail_Id = detail.Id,
+                        Invoice_Number = invoice.InvoiceNumber,
+                        Part_No = partNo,
+                        Serial_No = parsedSerialNo,
+                        Raw_Barcode = barcode,
+                        Scanned_By = req.UserId,
+                        Scanned_On = DateTime.Now
+                    });
+
+                    // Step 9: Increment
+                    detail.Label_Qty += scannedQty;
+
+                    if (isBoxBarcode)
+                        detail.Box_Qty += scannedQty;
+                    else
+                        detail.Part_Qty += scannedQty;
+
+                    detail.Last_Scan = DateTime.Now;
+                    detail.Modified_By = req.UserId;
+                    detail.Modified_On = DateTime.Now;
+
+                    header.Scanned_Qty++;
+                    header.Modified_By = req.UserId;
+                    header.Modified_On = DateTime.Now;
+
+                    // Tracked 'detail' is returned as the same instance by EF, so
+                    // allDetails already reflects the unsaved increments above.
+                    var allDetails = await _context.PartScanDetails
+                        .Where(x => x.Header_Id == header.Id && x.Is_Active)
+                        .ToListAsync();
+
+                    bool allComplete = allPendingLines
+                        .GroupBy(x => x.PartNumber)
+                        .All(g =>
+                        {
+                            int reqQty = g.Sum(x => x.Quantity);
+
+                            var d = g.Key == partNo
+                                ? detail
+                                : allDetails.FirstOrDefault(x => x.Part_No == g.Key);
+
+                            bool boxDone = !requireBox || (d?.Box_Qty ?? 0) >= reqQty;
+                            bool partDone = !requirePart || (d?.Part_Qty ?? 0) >= reqQty;
+
+                            return boxDone && partDone;
+                        });
+
+                    if (allComplete)
+                        header.Status = "COMPLETED";
+
+                    await _context.SaveChangesAsync();
+                    await transaction.CommitAsync();
+
+                    return Ok(new
+                    {
+                        message = "Scanned Successfully",
+                        partNo,
+                        serialNo = parsedSerialNo,
+                        labelQty = detail.Label_Qty,
+                        boxQty = detail.Box_Qty,
+                        partQty = detail.Part_Qty,
+                        invoiceQty,
+                        headerId = header.Id,
+                        headerStatus = header.Status,
+                        scanType = isBoxBarcode ? "BOX SCAN" : "PART SCAN"
+                    });
+                }
+                catch
                 {
-                    Header_Id = header.Id,
-                    Part_No = partNo,
-                    Invoice_Qty = invoiceQty,
-                    Label_Qty = 0,
-                    Box_Qty = 0,
-                    Part_Qty = 0,
-                    Is_Active = true,
-                    Created_By = req.UserId,
-                    Created_On = DateTime.Now
-                };
-                _context.PartScanDetails.Add(detail);
-                await _context.SaveChangesAsync();
-            }
-
-
-            // Step 7: Validate current quantity + scanned quantity
-            int currentQty = isBoxBarcode
-                ? detail.Box_Qty
-                : detail.Part_Qty;
-
-            if (currentQty + scannedQty > invoiceQty)
-            {
-                return BadRequest(
-                    $"Scan quantity exceeded for {partNo}. " +
-                    $"Current: {currentQty}, Scanned: {scannedQty}, " +
-                    $"Invoice: {invoiceQty}");
-            }
-
-
-            // ── Step 8: Record unique serial ──────────────────────────────────
-            _context.PartScanSerials.Add(new PartScanSerial
-            {
-                Header_Id = header.Id,
-                Detail_Id = detail.Id,
-                Invoice_Number = invoice.InvoiceNumber,
-                Part_No = partNo,
-                Serial_No = parsedSerialNo,
-                Raw_Barcode = barcode,
-                Scanned_By = req.UserId,
-                Scanned_On = DateTime.Now
-            });
-
-            // ── Step 9: Increment ─────────────────────────────────────────────
-            detail.Label_Qty += scannedQty;
-
-            if (isBoxBarcode)
-                detail.Box_Qty += scannedQty;
-            else
-                detail.Part_Qty += scannedQty;
-
-            detail.Last_Scan = DateTime.Now;
-            detail.Modified_By = req.UserId;
-            detail.Modified_On = DateTime.Now;
-
-            header.Scanned_Qty++;
-            header.Modified_By = req.UserId;
-            header.Modified_On = DateTime.Now;
-
-            var allDetails = await _context.PartScanDetails
-                .Where(x => x.Header_Id == header.Id && x.Is_Active)
-                .ToListAsync();
-
-          
-
-            bool allComplete = allPendingLines
-                .GroupBy(x => x.PartNumber)
-                .All(g =>
-                {
-                    int reqQty = g.Sum(x => x.Quantity);
-
-                    var d = g.Key == partNo
-                        ? detail
-                        : allDetails.FirstOrDefault(x => x.Part_No == g.Key);
-
-                    bool boxDone = !requireBox || (d?.Box_Qty ?? 0) >= reqQty;
-                    bool partDone = !requirePart || (d?.Part_Qty ?? 0) >= reqQty;
-
-                    return boxDone && partDone;
-                });
-
-            if (allComplete)
-                header.Status = "COMPLETED";
-
-            await _context.SaveChangesAsync();
-
-            await transaction.CommitAsync();
-
-            return Ok(new
-            {
-                message = "Scanned Successfully",
-                partNo,
-                serialNo = parsedSerialNo,
-                labelQty = detail.Label_Qty,
-                boxQty = detail.Box_Qty,
-                partQty = detail.Part_Qty,
-                invoiceQty,
-                headerId = header.Id,
-                headerStatus = header.Status,
-                scanType = isBoxBarcode ? "BOX SCAN" : "PART SCAN"
+                    await transaction.RollbackAsync();
+                    throw;
+                }
             });
         }
+
+        // ── POST /api/partscan/scan ───────────────────────────────────────────
+        //[HttpPost("scan")]
+        //public async Task<IActionResult> Scan([FromBody] ScanRequest req)
+        //{
+        //    if (string.IsNullOrWhiteSpace(req.Barcode))
+        //        return BadRequest("Barcode is empty");
+
+        //    var barcode = req.Barcode.Trim();
+
+        //    // ── Step 1: Find pending invoice (moved up — need customer before parsing) ──
+        //    var invoice = await _context.Invoices
+        //        .Where(x => x.CreatedBy == req.UserId && x.DispatchStatus == "Pending")
+        //        .OrderByDescending(x => x.Id)
+        //        .FirstOrDefaultAsync();
+
+        //    if (invoice == null)
+        //        return BadRequest("No pending invoice found for this user");
+
+        //    var customer = await _context.CustomerMasters
+        //        .FirstOrDefaultAsync(x => x.CustomerId == invoice.CustomerId);
+
+        //    // ── Step 2: Parse barcode using the customer's configured Barcode Type ────
+        //    var (parsedPartNo, parsedSerialNo, scannedQty) =
+        //        BarcodeParser.Parse(barcode, customer?.BarcodeType);
+
+        //    if (string.IsNullOrEmpty(parsedPartNo))
+        //        return BadRequest($"Could not extract Part Number from barcode. Raw: '{barcode}'");
+
+        //    if (string.IsNullOrEmpty(parsedSerialNo))
+        //        return BadRequest($"Could not extract Serial Number from barcode. Raw: '{barcode}'");
+
+        //    var allPendingLines = await _context.Invoices
+        //        .Where(x =>
+        //            x.InvoiceNumber == invoice.InvoiceNumber &&
+        //            x.DispatchStatus == "Pending")
+        //        .ToListAsync();
+
+        //    // ── Step 3: Match part number ─────────────────────────────────────
+        //    // ── Step 3: Match part number ─────────────────────────────────────
+        //    // Compare with dashes/spaces stripped, since KIA barcodes print
+        //    // "28530-08360" but invoice data stores "2853008360".
+        //    string NormalizePart(string s) => Regex.Replace(s ?? "", @"[^A-Za-z0-9]", "").ToUpperInvariant();
+
+        //    string normalizedScanned = NormalizePart(parsedPartNo);
+
+        //    var matchedLine =
+        //        allPendingLines.FirstOrDefault(x =>
+        //            NormalizePart(x.PartNumber) == normalizedScanned) ??
+        //        allPendingLines.FirstOrDefault(x =>
+        //            normalizedScanned.Contains(NormalizePart(x.PartNumber)));
+
+        //    if (matchedLine == null)
+        //        return BadRequest($"Part '{parsedPartNo}' not found in invoice {invoice.InvoiceNumber}");
+
+        //    string partNo = matchedLine.PartNumber;
+        //    int invoiceQty = allPendingLines
+        //        .Where(x => x.PartNumber == partNo)
+        //        .Sum(x => x.Quantity);
+
+
+        //    // Validate scanned quantity
+        //    if (scannedQty <= 0)
+        //        return BadRequest("Scanned quantity must be greater than zero.");
+
+        //    // Identify scan type
+        //    bool isBoxBarcode =
+        //        barcode.Contains(" ") &&
+        //        Regex.IsMatch(barcode, @"\d{10,}");
+
+        //    bool requireBox = customer?.IsBox == true;
+        //    bool requirePart = customer?.IsPart == true;
+
+        //    // Validate customer scan configuration BEFORE creating records
+        //    if (isBoxBarcode && !requireBox)
+        //        return BadRequest("Box scanning is not required for this customer.");
+
+        //    if (!isBoxBarcode && !requirePart)
+        //        return BadRequest("Part scanning is not required for this customer.");
+
+
+        //    // ── Step 4: Duplicate serial check ────────────────────────────────
+
+        //    // Step 4: Start transaction and check duplicate serial
+        //    await using var transaction = await _context.Database.BeginTransactionAsync(
+        //        System.Data.IsolationLevel.Serializable);
+
+        //    bool alreadyScanned = await _context.PartScanSerials
+        //        .AnyAsync(x =>
+        //            x.Invoice_Number == invoice.InvoiceNumber &&
+        //            x.Serial_No == parsedSerialNo);
+
+        //    if (alreadyScanned)
+        //        return BadRequest($"Duplicate! Serial '{parsedSerialNo}' already scanned.");
+
+        //    // ── Step 5: Ensure header ─────────────────────────────────────────
+        //    var header = await _context.PartScanHeader
+        //        .FirstOrDefaultAsync(x =>
+        //            x.Invoice_Number == invoice.InvoiceNumber && x.Is_Active);
+
+        //    if (header == null)
+        //    {
+        //        header = new PartScanHeader
+        //        {
+        //            Invoice_Number = invoice.InvoiceNumber,
+        //            Customer_Name = customer?.CustomerName ?? "",
+        //            Customer_No = invoice.CustomerId,
+        //            Status = "IN PROGRESS",
+        //            Total_Qty = allPendingLines.Sum(x => x.Quantity),
+        //            Scanned_Qty = 0,
+        //            Is_Active = true,
+        //            Created_By = req.UserId,
+        //            Created_On = DateTime.Now
+        //        };
+        //        _context.PartScanHeader.Add(header);
+        //        await _context.SaveChangesAsync();
+        //    }
+
+        //    // ── Step 6: Ensure detail row ─────────────────────────────────────
+        //    var detail = await _context.PartScanDetails
+        //        .FirstOrDefaultAsync(x =>
+        //            x.Header_Id == header.Id &&
+        //            x.Part_No == partNo &&
+        //            x.Is_Active);
+
+        //    if (detail == null)
+        //    {
+        //        detail = new PartScanDetail
+        //        {
+        //            Header_Id = header.Id,
+        //            Part_No = partNo,
+        //            Invoice_Qty = invoiceQty,
+        //            Label_Qty = 0,
+        //            Box_Qty = 0,
+        //            Part_Qty = 0,
+        //            Is_Active = true,
+        //            Created_By = req.UserId,
+        //            Created_On = DateTime.Now
+        //        };
+        //        _context.PartScanDetails.Add(detail);
+        //        await _context.SaveChangesAsync();
+        //    }
+
+
+        //    // Step 7: Validate current quantity + scanned quantity
+        //    int currentQty = isBoxBarcode
+        //        ? detail.Box_Qty
+        //        : detail.Part_Qty;
+
+        //    if (currentQty + scannedQty > invoiceQty)
+        //    {
+        //        return BadRequest(
+        //            $"Scan quantity exceeded for {partNo}. " +
+        //            $"Current: {currentQty}, Scanned: {scannedQty}, " +
+        //            $"Invoice: {invoiceQty}");
+        //    }
+
+
+        //    // ── Step 8: Record unique serial ──────────────────────────────────
+        //    _context.PartScanSerials.Add(new PartScanSerial
+        //    {
+        //        Header_Id = header.Id,
+        //        Detail_Id = detail.Id,
+        //        Invoice_Number = invoice.InvoiceNumber,
+        //        Part_No = partNo,
+        //        Serial_No = parsedSerialNo,
+        //        Raw_Barcode = barcode,
+        //        Scanned_By = req.UserId,
+        //        Scanned_On = DateTime.Now
+        //    });
+
+        //    // ── Step 9: Increment ─────────────────────────────────────────────
+        //    detail.Label_Qty += scannedQty;
+
+        //    if (isBoxBarcode)
+        //        detail.Box_Qty += scannedQty;
+        //    else
+        //        detail.Part_Qty += scannedQty;
+
+        //    detail.Last_Scan = DateTime.Now;
+        //    detail.Modified_By = req.UserId;
+        //    detail.Modified_On = DateTime.Now;
+
+        //    header.Scanned_Qty++;
+        //    header.Modified_By = req.UserId;
+        //    header.Modified_On = DateTime.Now;
+
+        //    var allDetails = await _context.PartScanDetails
+        //        .Where(x => x.Header_Id == header.Id && x.Is_Active)
+        //        .ToListAsync();
+
+
+
+        //    bool allComplete = allPendingLines
+        //        .GroupBy(x => x.PartNumber)
+        //        .All(g =>
+        //        {
+        //            int reqQty = g.Sum(x => x.Quantity);
+
+        //            var d = g.Key == partNo
+        //                ? detail
+        //                : allDetails.FirstOrDefault(x => x.Part_No == g.Key);
+
+        //            bool boxDone = !requireBox || (d?.Box_Qty ?? 0) >= reqQty;
+        //            bool partDone = !requirePart || (d?.Part_Qty ?? 0) >= reqQty;
+
+        //            return boxDone && partDone;
+        //        });
+
+        //    if (allComplete)
+        //        header.Status = "COMPLETED";
+
+        //    await _context.SaveChangesAsync();
+
+        //    await transaction.CommitAsync();
+
+        //    return Ok(new
+        //    {
+        //        message = "Scanned Successfully",
+        //        partNo,
+        //        serialNo = parsedSerialNo,
+        //        labelQty = detail.Label_Qty,
+        //        boxQty = detail.Box_Qty,
+        //        partQty = detail.Part_Qty,
+        //        invoiceQty,
+        //        headerId = header.Id,
+        //        headerStatus = header.Status,
+        //        scanType = isBoxBarcode ? "BOX SCAN" : "PART SCAN"
+        //    });
+        //}
         // ── POST /api/partscan/confirm/{headerId} ─────────────────────────────
 
         [HttpPost("confirm/{headerId}")]
@@ -411,7 +658,6 @@ namespace DFN_BMS.Controllers
 
             return Ok("Confirmed and saved successfully");
         }
-
     }
 
     public class ScanRequest

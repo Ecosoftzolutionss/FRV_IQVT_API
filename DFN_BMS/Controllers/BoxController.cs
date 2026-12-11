@@ -26,21 +26,14 @@ namespace DFN_BMS.Controllers
         {
             var parts = await (
                 from p in _context.PartMasters.AsNoTracking()
-
                 join pt in _context.PartTypeMasters.AsNoTracking()
                     on p.PartTypeId equals pt.PartTypeId into types
-
                 from pt in types.DefaultIfEmpty()
-
                 join u in _context.UomTypeMasters.AsNoTracking()
                     on p.UomId equals u.UomId into uoms
-
                 from u in uoms.DefaultIfEmpty()
-
                 where p.IsActive
-
                 orderby p.PartNumber
-
                 select new
                 {
                     p.PartId,
@@ -142,7 +135,6 @@ namespace DFN_BMS.Controllers
             try
             {
                 var validation = ValidateRequest(request);
-
                 if (validation != null)
                     return BadRequest(validation);
 

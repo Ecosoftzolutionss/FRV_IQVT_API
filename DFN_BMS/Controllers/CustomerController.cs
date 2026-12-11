@@ -23,20 +23,16 @@ namespace DFN_BMS.Controllers
                 .Where(x => x.IsActive == true)
                 .OrderByDescending(x => x.CustomerId)
                 .ToListAsync();
-
             return Ok(customers);
         }
 
         [HttpGet("{id}")]
         public async Task<IActionResult> GetCustomerById(int id)
         {
-            var customer = await _context.CustomerMasters
-                .FirstOrDefaultAsync(x => x.CustomerId == id && x.IsActive == true);
-
+            var customer = await _context.CustomerMasters.FirstOrDefaultAsync(x => x.CustomerId == id && x.IsActive == true);
             if (customer == null)
                 return NotFound("Customer not found");
-
-            return Ok(customer);
+                return Ok(customer);
         }
 
         [HttpPost]
